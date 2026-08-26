@@ -176,7 +176,11 @@ await channelClient.sendLiveMessage({ thingId, subject, payload });
 ### Artillery Lifecycle
 
 1. **Before Hook** (runs once, not in VU context):
-   - `beforeTest()`: Check that Ditto is available, create connections and things
+   - `beforeTest()`: Check that Ditto is available, then in this order: create the Kafka topics (a
+     pre-existing topic is verified against the configured partition count - a mismatch fails the
+     setup, because a topic auto-created by a Ditto subscribe has only 1 partition), create the
+     connections (the Kafka source connection is waited on until its consumer group has all source
+     partitions assigned, not just until Ditto reports it open), then create the things
    - `runWarmupIfEnabled()`: If enabled, pre-cache things by reading them in batches
 
 2. **VU Execution** (each VU runs scenarios):
@@ -184,7 +188,9 @@ await channelClient.sendLiveMessage({ thingId, subject, payload });
    - Each VU executes one enabled scenario and channel combination, chosen by weight
 
 3. **After Hook** (runs once after all VUs complete):
-   - `afterTest()`: Clean up things, connections, and Kafka topics
+   - `afterTest()`: Clean up things and their policies (404 tolerated; a policy is only deleted once
+     its thing is gone - on a clean database that is ~2 x `things.count` 404 calls, roughly twice
+     the runtime of the previous cleanup-only mode), connections, and Kafka topics
 
 ## Running the load test
 
@@ -198,7 +204,7 @@ SCENARIOS_TO_RUN="readThings,searchThings" npm run test
 
 ## Cleaning Up Residual Test Data
 
-If a test run is interrupted or fails, residual data (things, connections, Kafka topics) may remain. Use cleanup-only mode to remove this data.
+If a test run is interrupted or fails, residual data (things and their policies, connections, Kafka topics) may remain. Use cleanup-only mode to remove this data.
 
 Cleanup-only mode uses the same configuration as a test run. Use the same thing settings (count, start index, ID template
 and namespace) and Kafka topic names as the run you are cleaning up. It deletes:
@@ -215,6 +221,9 @@ and namespace) and Kafka topic names as the run you are cleaning up. It deletes:
 # Delete things and Kafka topics (add the connection IDs to also delete connections)
 CLEANUP_ONLY=1 DELETE_THINGS=1 DELETE_CREATE_UPDATE_THING_TOPICS=1 npm run test
 ```
+
+Cleanup-only mode exits with a non-zero code when something could not be deleted (the counts per
+kind are printed as `[Cleanup] Things: … ; Policies: …`), so a CI gate or Kubernetes Job can detect it.
 
 ### Selective Cleanup
 

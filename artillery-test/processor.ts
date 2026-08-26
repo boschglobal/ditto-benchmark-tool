@@ -140,13 +140,16 @@ export async function beforeTest(context: any, events: any): Promise<void> {
 
     if (config.cleanupOnly) {
         console.log('[Setup] Cleanup-only mode, no scenarios will run.');
+        let cleanupOk = false;
         try {
             testSetup = new TestSetup(true);
-            await testSetup.cleanup();
+            cleanupOk = await testSetup.cleanup();
         } catch (error: any) {
             console.error('[Setup] Cleanup failed:', error);
         }
-        process.exit(0);
+        // Non-zero exit so a Job/CI gate can see a failed cleanup (the benchmark workflow's
+        // pre-run cleanup pass relies on it).
+        process.exit(cleanupOk ? 0 : 1);
     } else if (enabledScenarios.length === 0) {
         if (config.things.createBeforeTest) {
             shouldExitAfterSetup = true;

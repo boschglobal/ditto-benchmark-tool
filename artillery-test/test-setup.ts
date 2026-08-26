@@ -19,6 +19,18 @@ import { DEVICE_LIVE_MESSAGES, getConfigEnabledScenarios, getThingId, MODIFY_THI
 import { debugLog } from './utils';
 import { WebSocketChannel } from './channels/websocket-channel';
 
+interface DeleteCounts {
+    deleted: number;
+    notFound: number;
+    failed: number;
+}
+
+interface DeleteThingsResult {
+    ok: boolean;
+    things: DeleteCounts;
+    policies: DeleteCounts;
+}
+
 /**
  * TestSetup - Manages resource lifecycle for Artillery tests
  * Handles: connections, things creation/deletion, Kafka topics, cleanup
@@ -32,11 +44,14 @@ export class TestSetup {
     kafkaSourceConnectionCreated: boolean = false;
     kafkaTargetConnectionCreated: boolean = false;
     cleanupCalled: boolean = false;
+    cleanupSucceeded: boolean = false;
     public cleanupOnly: boolean = false;
 
     createThingsInitiated = false;
     thingsDeleted = false;
     connectionsDeleted = false;
+    /** Partition counts observed when the Kafka topics were created/verified in setupConnections(). */
+    topicPartitions: kafkaUtil.TopicPartitionCounts | null = null;
 
     readonly shouldDeleteThings = this.config.things.deleteAfterTest && this.config.things.count > 0;
     readonly shouldDeleteConnections = this.config.connections.deleteAfterTest;
@@ -81,9 +96,14 @@ export class TestSetup {
         }
 
         if (needsKafkaSource && !this.kafkaSourceConnectionId) {
-            if (this.config.connections.preCreatedIds.kafkaSource) {
-                console.log(`[Ditto] Using existing Kafka Source connection: ${this.config.connections.preCreatedIds.kafkaSource}`);
-                this.kafkaSourceConnectionId = this.config.connections.preCreatedIds.kafkaSource;
+            // The topics must exist with the configured partition count BEFORE Ditto subscribes to them:
+            // a subscribe to a missing topic auto-creates it broker-side with 1 partition.
+            this.topicPartitions = await kafkaUtil.createThingsTopicsIfNotAvailable();
+
+            const preCreated = this.config.connections.preCreatedIds.kafkaSource;
+            if (preCreated) {
+                console.log(`[Ditto] Using existing Kafka Source connection: ${preCreated}`);
+                this.kafkaSourceConnectionId = preCreated;
             } else {
                 const kafkaConn = await httpUtil.createKafkaSourceConnection();
                 this.kafkaSourceConnectionId = kafkaConn.id;
@@ -92,6 +112,21 @@ export class TestSetup {
 
             if (this.kafkaSourceConnectionId) {
                 await httpUtil.waitForConnectionToOpen(this.kafkaSourceConnectionId);
+
+                if (preCreated) {
+                    console.warn('[Ditto] Pre-created Kafka Source connection: skipping the consumer-group wait - ' +
+                        'an already running consumer re-discovers a re-created topic only after metadata.max.age.ms ' +
+                        '(180s in Ditto), so the first batch may time out.');
+                } else {
+                    // "OPEN" only means Ditto's consumer actor started; wait until Kafka actually assigned the
+                    // source partitions to it. The group id defaults to the connection id (the tool never
+                    // sets specificConfig.groupId).
+                    await kafkaUtil.waitForConsumerGroupAssigned(
+                        this.kafkaSourceConnectionId,
+                        this.config.connections.kafka.topics.createUpdateThing.source.name,
+                        this.topicPartitions.source
+                    );
+                }
             }
         }
 
@@ -109,7 +144,9 @@ export class TestSetup {
 
         console.log('\n[Setup] Creating things...');
 
-        await kafkaUtil.createThingsTopicsIfNotAvailable();
+        if (!this.topicPartitions) {
+            throw new Error('[Setup] setupConnections() must run before createThings() (Kafka topics are created there)');
+        }
 
         if (this.config.connections.preCreatedIds.kafkaTarget) {
             console.log(`[Ditto] Using existing Kafka Target connection: ${this.config.connections.preCreatedIds.kafkaTarget}`);
@@ -128,36 +165,62 @@ export class TestSetup {
         await kafkaUtil.initializeConsumer();
 
         this.createThingsInitiated = true;
-        await kafkaUtil.createThingsAndPolicies(this.config.things.count);
+        await kafkaUtil.createThingsAndPolicies(this.config.things.count, this.topicPartitions.reply);
 
         console.log(`[Setup] Created ${this.config.things.count} things`);
     }
 
-    private async deleteThings(ignoreNotFound?: boolean): Promise<boolean> {
+    /**
+     * Delete every test thing and its (inline-created, same id) policy.
+     *
+     * Never throws and never stops early: this is also what the cleanup-only mode runs before a
+     * benchmark, so it must get through all ids on a dirty database. 404 is a normal outcome
+     * (clean database, or a thing that was never created). The policy is deleted only once the
+     * thing is gone (deleted or 404): Ditto allows deleting a policy that a thing still references,
+     * after which that thing is inaccessible for good. A policy skipped because its thing delete
+     * failed is exactly the orphan the next cleanup pass self-heals (thing 404 -> policy deleted).
+     */
+    private async deleteThings(): Promise<DeleteThingsResult> {
+        const things: DeleteCounts = { deleted: 0, notFound: 0, failed: 0 };
+        const policies: DeleteCounts = { deleted: 0, notFound: 0, failed: 0 };
 
         if (!this.shouldDeleteThings) {
-            return true;
+            return { ok: true, things, policies };
         }
 
-        console.log(`[Cleanup] Deleting ${this.config.things.count} things...`);
+        console.log(`[Cleanup] Deleting ${this.config.things.count} things and their policies...`);
 
         for (let i = 0; i < this.config.things.count; i++) {
-            try {
-                const thingId = getThingId(this.config, i);
-                await httpUtil.deleteThing(thingId);
-                await httpUtil.deletePolicy(thingId);
-            } catch (err: any) {
-                if (ignoreNotFound && err._status === 404) {
-                    debugLog('[Cleanup] IGNORE Failed to delete things:', err._value.message);
-                } else {
-                    console.error('[Cleanup] Failed to delete things:', err);
-                    throw err;
-                }
+            const thingId = getThingId(this.config, i);
+            const thingGone = await this.deleteEntity('thing', thingId, () => httpUtil.deleteThing(thingId), things);
+            if (thingGone) {
+                await this.deleteEntity('policy', thingId, () => httpUtil.deletePolicy(thingId), policies);
             }
         }
-        console.log('[Cleanup] Things deleted');
-        return true;
 
+        const format = (c: DeleteCounts) => `${c.deleted} deleted, ${c.notFound} not found, ${c.failed} failed`;
+        console.log(`[Cleanup] Things: ${format(things)}; Policies: ${format(policies)}`);
+        return { ok: things.failed === 0 && policies.failed === 0, things, policies };
+    }
+
+    /**
+     * @returns true when the entity is gone afterwards (deleted, or it did not exist)
+     */
+    private async deleteEntity(kind: string, id: string, deleteFn: () => Promise<any>, counts: DeleteCounts): Promise<boolean> {
+        try {
+            await deleteFn();
+            counts.deleted++;
+            return true;
+        } catch (err: any) {
+            if (err._status === 404) {
+                counts.notFound++;
+                debugLog(`[Cleanup] ${kind} ${id} not found`);
+                return true;
+            }
+            counts.failed++;
+            console.error(`[Cleanup] Failed to delete ${kind} ${id}:`, err._value?.message ?? err.message ?? err);
+            return false;
+        }
     }
 
     private async deleteConnections(ignoreNotFound?: boolean): Promise<boolean> {
@@ -210,10 +273,12 @@ export class TestSetup {
 
     /**
      * Perform complete cleanup (runs only once)
+     *
+     * @returns true when everything was cleaned up, false when something failed (details were logged)
      */
-    async cleanup(alreadyLoggedCleanupInfo: boolean = false) {
+    async cleanup(alreadyLoggedCleanupInfo: boolean = false): Promise<boolean> {
         if (this.cleanupCalled) {
-            return;
+            return this.cleanupSucceeded;
         }
         this.cleanupCalled = true;
 
@@ -225,13 +290,21 @@ export class TestSetup {
         try {
             // Stop producer/consumer first to prevent receiving further messages from ditto
             await kafkaUtil.stopProducerAndConsumer();
+            let thingsResult: DeleteThingsResult | null = null;
             if (this.createThingsInitiated || this.cleanupOnly) {
-                this.thingsDeleted = await this.deleteThings(this.cleanupOnly);
+                thingsResult = await this.deleteThings();
+                this.thingsDeleted = thingsResult.ok;
             }
+            // Connections and topics are cleaned up even when some things/policies could not be deleted.
             this.connectionsDeleted = await this.deleteConnections(this.cleanupOnly);
             await this.deleteKafkaTopics();
             await kafkaUtil.disconnectClients();
+            if (thingsResult && !thingsResult.ok) {
+                throw new Error(`Failed to delete ${thingsResult.things.failed} thing(s) / ` +
+                    `${thingsResult.policies.failed} polic${thingsResult.policies.failed === 1 ? 'y' : 'ies'}`);
+            }
             console.log('=== CLEANUP COMPLETE ===');
+            this.cleanupSucceeded = true;
         } catch (error: any) {
             // Ditto error messages are included in the _value field.
             console.error('[Cleanup] Cleanup was interrupted or failed:', error);
@@ -246,6 +319,7 @@ export class TestSetup {
                 );
             }
         }
+        return this.cleanupSucceeded;
     }
 
     onCleanupInterrupted(alreadyLoggedCleanupInfo: boolean = false) {

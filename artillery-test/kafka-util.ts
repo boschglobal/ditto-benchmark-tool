@@ -11,7 +11,7 @@
  * SPDX-License-Identifier: EPL-2.0
  */
 
-import { Kafka, Producer, Consumer, Admin, logLevel, Partitioners, KafkaMessage } from 'kafkajs';
+import { Kafka, Producer, Consumer, Admin, logLevel, Partitioners, KafkaMessage, AssignerProtocol } from 'kafkajs';
 import {
     getConfig,
     DEVICE_ID_HEADER,
@@ -24,6 +24,17 @@ import { getKafkaBootstrapServers, getThingId } from './config';
 
 const DITTO_COMMANDS_MODIFY_TOPIC_PATH = 'things/twin/commands/modify';
 const THING_PERSISTED_ACK = 'twin-persisted';
+
+// Internal safety guards (unreachable Kafka, group join never happening), not operational settings.
+const CONSUMER_START_TIMEOUT_MS = 30000;
+const GROUP_ASSIGN_TIMEOUT_MS = 30000;
+const GROUP_ASSIGN_POLL_MS = 500;
+
+/** Actual partition counts of the create/update topics, as observed on the broker. */
+export interface TopicPartitionCounts {
+    source: number;
+    reply: number;
+}
 
 interface BatchResolver {
     thingIds: Set<string>;
@@ -109,60 +120,55 @@ async function initializeConsumer(): Promise<Consumer> {
 }
 
 /**
- * Wait for Kafka consumer to be fully ready (connected + joined group).
+ * Start the reply-topic consumer and resolve only once it is guaranteed to receive every message
+ * produced from now on:
+ *  (a) GROUP_JOIN reported all `replyPartitions` partitions of the reply topic assigned to this
+ *      (single-member) group, and
+ *  (b) a subsequent FETCH fired - kafkajs resolves the fetch offsets of ALL assigned partitions
+ *      before emitting the first FETCH, so anything produced after that point is fetched.
+ * Both listeners are attached BEFORE run() so no event can be missed.
  *
- * Note: The timeouts below are internal safety guards, not configurable operational timeouts.
- * They prevent hanging if Kafka is unreachable and handle kafkajs event timing edge cases.
+ * The timeout is an internal safety guard (unreachable Kafka, group join failure), not a
+ * configurable operational timeout.
  */
-async function waitForConsumerReady(consumer: Consumer): Promise<void> {
-    return new Promise((resolve, reject) => {
-        // Safety timeout: fail fast if Kafka is unreachable or group join fails
-        const timeout = setTimeout(() => {
-            reject(new Error('Timeout waiting for consumer to join group'));
-        }, 10000);
-
-        const { CONNECT, GROUP_JOIN } = consumer.events;
-        let connected = false;
-        let groupJoined = false;
-
-        const checkReady = () => {
-            if (connected && groupJoined) {
-                clearTimeout(timeout);
-                // Brief stabilization delay to ensure consumer is fully ready before use
-                setTimeout(() => {
-                    debugLog('[Kafka] Consumer ready');
-                    resolve();
-                }, 500);
-            }
-        };
-
-        consumer.on(CONNECT, () => {
-            connected = true;
-            checkReady();
-        });
-
-        consumer.on(GROUP_JOIN, () => {
-            groupJoined = true;
-            checkReady();
-        });
-
-        // Fallback: if already connected, GROUP_JOIN event may not fire reliably
-        if ((consumer as any).connected) {
-            connected = true;
-            setTimeout(() => {
-                if (!groupJoined) {
-                    groupJoined = true;
-                    checkReady();
-                }
-            }, 1000);
-        }
-    });
-}
-
-async function startConsumerIfNeeded(consumer: Consumer): Promise<void> {
+async function startConsumer(consumer: Consumer, replyPartitions: number): Promise<void> {
     if (consumerRunning) return;
-
     consumerRunning = true;
+
+    const replyTopic = getConfig().connections.kafka.topics.createUpdateThing.reply.name;
+    const { GROUP_JOIN, FETCH } = consumer.events;
+
+    let rejectReady: (err: Error) => void = () => {};
+    const ready = new Promise<void>((resolve, reject) => {
+        let assigned = false;
+        let assignedPartitions: number[] = [];
+        const removers: Array<() => void> = [];
+        let settled = false;
+        const done = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            removers.forEach(remove => remove());
+            if (err) reject(err); else resolve();
+        };
+        rejectReady = done;
+        const timeout = setTimeout(() => done(new Error(
+            `Timeout (${CONSUMER_START_TIMEOUT_MS}ms) waiting for the reply consumer: assigned ${replyTopic} ` +
+            `partitions [${assignedPartitions}], expected ${replyPartitions}` +
+            (assigned ? ' - group joined but no fetch happened' : ''))), CONSUMER_START_TIMEOUT_MS);
+
+        removers.push(consumer.on(GROUP_JOIN, (event: any) => {
+            assignedPartitions = event.payload?.memberAssignment?.[replyTopic] ?? [];
+            assigned = new Set(assignedPartitions).size >= replyPartitions;
+            debugLog(`[Kafka] Consumer joined group, assigned ${replyTopic} partitions: [${assignedPartitions}]`);
+        }));
+        removers.push(consumer.on(FETCH, () => {
+            if (assigned) {
+                debugLog('[Kafka] Consumer ready (group joined, offsets resolved, fetching)');
+                done();
+            }
+        }));
+    });
 
     consumer.run({
         eachMessage: async ({ topic, partition, message } : { topic: string, partition: number, message: KafkaMessage }) => {
@@ -192,6 +198,7 @@ async function startConsumerIfNeeded(consumer: Consumer): Promise<void> {
         }
     }).catch((err: any) => {
         console.error('[Kafka] Consumer error:', err);
+        rejectReady(err);
         for (const resolver of currentBatchResolvers.values()) {
             clearTimeout(resolver.timeout);
             resolver.reject(err);
@@ -199,6 +206,8 @@ async function startConsumerIfNeeded(consumer: Consumer): Promise<void> {
         currentBatchResolvers.clear();
         consumerRunning = false;
     });
+
+    await ready;
 }
 
 async function getAdminClient(): Promise<Admin> {
@@ -209,34 +218,119 @@ async function getAdminClient(): Promise<Admin> {
     return admin;
 }
 
-async function createThingsTopicsIfNotAvailable(): Promise<void> {
+/**
+ * Create the create/update topics with the configured partition counts, or verify pre-existing ones.
+ *
+ * Must run BEFORE the Ditto Kafka source connection subscribes: a subscribe to a missing topic
+ * auto-creates it broker-side with the broker default of 1 partition (auto.create.topics.enable /
+ * allow.auto.create.topics both default to true), and a create-if-missing afterwards would use it
+ * silently. A pre-existing topic whose partition count differs from the config therefore fails the
+ * setup instead of being used.
+ *
+ * @returns the partition counts actually observed on the broker (callers must use these, never the config)
+ */
+async function createThingsTopicsIfNotAvailable(): Promise<TopicPartitionCounts> {
     const adminClient = await getAdminClient();
     const existingTopics = await adminClient.listTopics();
     const kafkaTopicsConfig = getConfig().connections.kafka.topics.createUpdateThing;
 
     const requiredTopics = [
-        { topic: kafkaTopicsConfig.source.name, numPartitions: kafkaTopicsConfig.source.partitions, replicationFactor: 1 },
-        { topic: kafkaTopicsConfig.reply.name, numPartitions: kafkaTopicsConfig.reply.partitions, replicationFactor: 1 }
+        { key: 'source' as const, topic: kafkaTopicsConfig.source.name, numPartitions: kafkaTopicsConfig.source.partitions, replicationFactor: 1 },
+        { key: 'reply' as const, topic: kafkaTopicsConfig.reply.name, numPartitions: kafkaTopicsConfig.reply.partitions, replicationFactor: 1 }
     ];
 
     const topicsToCreate = requiredTopics.filter(topicConfig => !existingTopics.includes(topicConfig.topic));
 
-    if (topicsToCreate.length === 0) {
+    if (topicsToCreate.length > 0) {
+        debugLog(`[Kafka] Creating ${topicsToCreate.length} topics...`);
+        await adminClient.createTopics({
+            topics: topicsToCreate.map(({ topic, numPartitions, replicationFactor }) => ({ topic, numPartitions, replicationFactor }))
+        });
+
+        const updatedTopics = await adminClient.listTopics();
+        const missingTopics = requiredTopics.filter(topicConfig => !updatedTopics.includes(topicConfig.topic));
+
+        if (missingTopics.length > 0) {
+            throw new Error(`Topics not found after creation: ${missingTopics.map(c => c.topic).join(', ')}`);
+        }
+    } else {
         debugLog('[Kafka] All required topics already exist');
-        return;
     }
 
-    debugLog(`[Kafka] Creating ${topicsToCreate.length} topics...`);
-    await adminClient.createTopics({ topics: topicsToCreate });
+    // Only called once every topic is known to exist: a metadata request for a missing topic would
+    // itself auto-create it (kafkajs sends allowAutoTopicCreation=true).
+    const metadata = await adminClient.fetchTopicMetadata({ topics: requiredTopics.map(t => t.topic) });
+    const actualPartitions = new Map(metadata.topics.map(t => [t.name, t.partitions.length]));
 
-    const updatedTopics = await adminClient.listTopics();
-    const missingTopics = requiredTopics.filter(topicConfig => !updatedTopics.includes(topicConfig.topic));
+    const counts: TopicPartitionCounts = { source: 0, reply: 0 };
+    for (const topicConfig of requiredTopics) {
+        const created = topicsToCreate.includes(topicConfig);
+        const actual = actualPartitions.get(topicConfig.topic) ?? 0;
+        if (actual !== topicConfig.numPartitions) {
+            throw new Error(`Kafka topic ${topicConfig.topic} exists with ${actual} partition(s), config expects ` +
+                `${topicConfig.numPartitions} - delete it or fix the config (a topic auto-created by a Ditto subscribe has 1 partition)`);
+        }
+        counts[topicConfig.key] = actual;
+        console.log(`[Kafka] Topic ${topicConfig.topic}: ${actual} partition(s) (${created ? 'created' : 'existing, verified'})`);
+    }
+    return counts;
+}
 
-    if (missingTopics.length > 0) {
-        throw new Error(`Topics not found after creation: ${missingTopics.map(c => c.topic).join(', ')}`);
+/**
+ * Wait until the consumer group of the Ditto Kafka source has ALL `expectedPartitions` partitions of
+ * `topic` assigned. Ditto reports the source "open / Consumer started." when its consumer actor
+ * starts, not when Kafka has assigned partitions - and with auto.offset.reset=latest (Ditto leaves
+ * the Kafka default) anything produced before the assignment is never consumed.
+ *
+ * Assumes the classic consumer group protocol: DescribeGroups exposes member assignments only for
+ * classic groups (Ditto uses kafka-clients 3.x; a 4.x client with group.protocol=consumer would be
+ * invisible here). A group that does not exist yet is reported as state "Dead" without an error and
+ * is simply polled again; a member without an assignment (mid-rebalance) decodes to null.
+ *
+ * Residual window: once the group is Stable the Java consumer resolves its `latest` position on its
+ * next poll (Pekko poll-interval 50ms). Callers spend seconds (target connection, own consumer start)
+ * before producing, which covers it - never move the first produce ahead of this wait.
+ */
+async function waitForConsumerGroupAssigned(groupId: string, topic: string, expectedPartitions: number): Promise<void> {
+    const adminClient = await getAdminClient();
+    const deadline = Date.now() + GROUP_ASSIGN_TIMEOUT_MS;
+    let state = 'unknown';
+    let assigned: number[] = [];
+    let lastError: string | undefined;
+
+    console.log(`[Kafka] Waiting for consumer group ${groupId} to be assigned ${expectedPartitions} partition(s) of ${topic}...`);
+
+    while (true) {
+        try {
+            const { groups } = await adminClient.describeGroups([groupId]);
+            const group = groups.find(g => g.groupId === groupId) ?? groups[0];
+            state = group?.state ?? 'unknown';
+            const partitions = new Set<number>();
+            for (const member of group?.members ?? []) {
+                const decoded = AssignerProtocol.MemberAssignment.decode(member.memberAssignment);
+                for (const partition of decoded?.assignment?.[topic] ?? []) {
+                    partitions.add(partition);
+                }
+            }
+            assigned = Array.from(partitions).sort((a, b) => a - b);
+            lastError = undefined;
+
+            if (state === 'Stable' && partitions.size >= expectedPartitions) {
+                console.log(`[Kafka] Consumer group ${groupId} is Stable, assigned ${topic} partitions: [${assigned}]`);
+                return;
+            }
+        } catch (err: any) {
+            lastError = err.message ?? String(err);
+        }
+
+        if (Date.now() >= deadline) break;
+        debugLog(`[Kafka] Consumer group ${groupId}: state ${state}, assigned [${assigned}]${lastError ? `, error: ${lastError}` : ''} - waiting`);
+        await new Promise(resolve => setTimeout(resolve, GROUP_ASSIGN_POLL_MS));
     }
 
-    debugLog('[Kafka] Topics created and verified');
+    throw new Error(`Ditto Kafka source consumer group ${groupId} not assigned to ${topic} within ${GROUP_ASSIGN_TIMEOUT_MS}ms ` +
+        `(state ${state}, assigned [${assigned}], expected ${expectedPartitions} partitions` +
+        `${lastError ? `, last error: ${lastError}` : ''}). Only classic consumer groups are visible via DescribeGroups.`);
 }
 
 async function deleteTopics(): Promise<void> {
@@ -253,12 +347,11 @@ async function deleteTopics(): Promise<void> {
     }
 }
 
-async function sendCreateThingsAndPolicies(thingsCount: number): Promise<void> {
+async function sendCreateThingsAndPolicies(thingsCount: number, replyPartitions: number): Promise<void> {
     const prod = await initializeProducer();
     const cons = await initializeConsumer();
 
-    await startConsumerIfNeeded(cons);
-    await waitForConsumerReady(cons);
+    await startConsumer(cons, replyPartitions);
 
     const config = getConfig();
     const batchSize = config.things.createBatchSize;
@@ -311,7 +404,9 @@ function registerBatchConsumer(batchId: number, thingIdsSet: Set<string>): Promi
     return new Promise((resolve, reject) => {
         const maxWaitDuration = parseDuration(getConfig().connections.kafka.topics.createUpdateThing.maxWaitDuration);
         const timeout = setTimeout(() => {
-            console.error(`[Kafka] Timeout for batch ${batchId} (${thingIdsSet.size} things missing)`);
+            const missing = Array.from(thingIdsSet);
+            console.error(`[Kafka] Timeout for batch ${batchId} (${missing.length} things missing): ` +
+                `${missing.slice(0, 10).join(', ')}${missing.length > 10 ? ', ...' : ''}`);
             currentBatchResolvers.delete(batchId);
             reject(new Error(`Timeout waiting for thing creation in batch ${batchId}`));
         }, maxWaitDuration);
@@ -422,6 +517,7 @@ export {
     initializeProducer,
     initializeConsumer,
     createThingsTopicsIfNotAvailable,
+    waitForConsumerGroupAssigned,
     deleteTopics,
     sendCreateThingsAndPolicies as createThingsAndPolicies,
     sendModifyThing,
