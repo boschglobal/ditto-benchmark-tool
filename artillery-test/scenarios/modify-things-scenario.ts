@@ -58,7 +58,8 @@ export const modifyThingsScenario: Scenario = {
                 () => channelClient.modifyThing({
                     thingId,
                     updates: {
-                        path: `${DEVICE_FEATURE_NAME}/properties/${DEVICE_FEATURE_PROPERTY}`,
+                        featureId: DEVICE_FEATURE_NAME,
+                        propertyPath: DEVICE_FEATURE_PROPERTY,
                         value: Math.floor(Math.random() * 1000)
                     },
                     timeout

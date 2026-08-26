@@ -187,7 +187,7 @@ export class WebSocketChannel implements ThingModifier, LiveMessenger {
         return bufferStep.withoutBuffer();
     }
 
-    async modifyThing({ thingId, updates, timeout }: { thingId: string; updates: { path: string; value: any }; timeout?: number }): Promise<any> {
+    async modifyThing({ thingId, updates, timeout }: { thingId: string; updates: { featureId: string; propertyPath: string; value: any }; timeout?: number }): Promise<any> {
         if (!this.sharedTwinClient) {
             throw new Error('[WebSocket Channel] Twin channel not connected');
         }
@@ -196,8 +196,8 @@ export class WebSocketChannel implements ThingModifier, LiveMessenger {
         if (timeout !== undefined) {
             options.addHeader('timeout', timeout.toString());
         }
-        return await this.sharedTwinClient.getThingsHandle()
-            .putAttribute(thingId, updates.path, updates.value, options);
+        return await this.sharedTwinClient.getFeaturesHandle(thingId)
+            .putProperty(updates.featureId, updates.propertyPath, updates.value, options);
     }
 
     async sendLiveMessage({ thingId, subject, payload, timeout }: { thingId: string; subject: string; payload: any; timeout?: number }): Promise<any> {

@@ -287,14 +287,14 @@ async function getThings(ids: string[]): Promise<Thing[]> {
     }
 }
 
-async function modifyThingAttribute(thingId: string, attributePath: string, value: any, timeout?: number): Promise<any> {
+async function modifyFeatureProperty(thingId: string, featureId: string, propertyPath: string, value: any, timeout?: number): Promise<any> {
     const client = await initializeDittoClient();
     try {
         const options = getDefaultOptions();
         if (timeout !== undefined) {
             options.addRequestParameter('timeout', timeout.toString());
         }
-        return await client!.getThingsHandle().putAttribute(thingId, attributePath, value, options);
+        return await client!.getFeaturesHandle(thingId).putProperty(featureId, propertyPath, value, options);
     } catch (error: any) {
         console.error(`[HTTP] Failed to modify thing ${thingId}:`, error.message);
         throw error;
@@ -567,7 +567,7 @@ export {
     deleteConnection,
     getThing,
     getThings as getThingsBatch,
-    modifyThingAttribute,
+    modifyFeatureProperty,
     searchThingById,
     sendLiveMessageToThing,
     deleteThing,

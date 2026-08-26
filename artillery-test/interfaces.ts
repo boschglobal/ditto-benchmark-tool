@@ -36,7 +36,7 @@ export interface ThingSearcher {
  * Channel that supports modifying things
  */
 export interface ThingModifier {
-    modifyThing(params: { thingId: string; updates: { path: string; value: any }; timeout?: number }): Promise<any>;
+    modifyThing(params: { thingId: string; updates: { featureId: string; propertyPath: string; value: any }; timeout?: number }): Promise<any>;
 }
 
 /**

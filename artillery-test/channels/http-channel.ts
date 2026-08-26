@@ -44,11 +44,11 @@ export class HttpChannel implements ThingReader, ThingSearcher, ThingModifier, L
     }
 
     /**
-     * Modify a thing (update attributes)
-     * @param params - { thingId, updates: { path, value }, timeout }
+     * Modify a thing (update a feature property)
+     * @param params - { thingId, updates: { featureId, propertyPath, value }, timeout }
      */
-    async modifyThing({ thingId, updates, timeout }: { thingId: string; updates: { path: string; value: any }; timeout?: number }): Promise<any> {
-        return await httpUtil.modifyThingAttribute(thingId, updates.path, updates.value, timeout);
+    async modifyThing({ thingId, updates, timeout }: { thingId: string; updates: { featureId: string; propertyPath: string; value: any }; timeout?: number }): Promise<any> {
+        return await httpUtil.modifyFeatureProperty(thingId, updates.featureId, updates.propertyPath, updates.value, timeout);
     }
 
     /**

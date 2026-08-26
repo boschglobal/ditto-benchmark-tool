@@ -320,7 +320,7 @@ function registerBatchConsumer(batchId: number, thingIdsSet: Set<string>): Promi
     });
 }
 
-async function sendModifyThing(thingId: string, updates: { path: string; value: any }, timeout?: number): Promise<void> {
+async function sendModifyThing(thingId: string, updates: { featureId: string; propertyPath: string; value: any }, timeout?: number): Promise<void> {
     const prod = await initializeProducer();
     const config = getConfig();
 
@@ -332,7 +332,8 @@ async function sendModifyThing(thingId: string, updates: { path: string; value: 
     const message = {
         topic: `${config.things.namespace}/${thingId.split(':')[1]}/${DITTO_COMMANDS_MODIFY_TOPIC_PATH}`,
         headers: messageHeaders,
-        path: updates.path,
+        // Ditto Protocol paths are absolute JSON pointers into the thing, e.g. /features/<id>/properties/<path>
+        path: `/features/${updates.featureId}/properties/${updates.propertyPath}`,
         value: updates.value
     };
 

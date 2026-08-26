@@ -24,7 +24,7 @@ export class KafkaChannel implements ThingModifier {
      * Modify a thing via Kafka
      * @param params - { thingId, updates, timeout }
      */
-    async modifyThing({ thingId, updates, timeout }: { thingId: string; updates: { path: string; value: any }; timeout?: number }): Promise<any> {
+    async modifyThing({ thingId, updates, timeout }: { thingId: string; updates: { featureId: string; propertyPath: string; value: any }; timeout?: number }): Promise<any> {
         return await kafkaUtil.sendModifyThing(thingId, updates, timeout);
     }
 }
