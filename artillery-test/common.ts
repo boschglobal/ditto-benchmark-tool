@@ -61,6 +61,7 @@ function applyEnvOverrides(config: TestConfigData): void {
     if (process.env.CREATE_THINGS) config.things.createBeforeTest = process.env.CREATE_THINGS === '1';
     if (process.env.CREATE_THINGS_BATCH_SIZE) config.things.createBatchSize = parseInt(process.env.CREATE_THINGS_BATCH_SIZE) || config.things.createBatchSize;
     if (process.env.DELETE_THINGS) config.things.deleteAfterTest = process.env.DELETE_THINGS === '1';
+    if (process.env.THINGS_RUN_ID) config.things.runId = process.env.THINGS_RUN_ID;
 
     // Connections
     if (process.env.CREATE_DITTO_CONNECTIONS) config.connections.createBeforeTest = process.env.CREATE_DITTO_CONNECTIONS === '1';

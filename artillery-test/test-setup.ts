@@ -15,7 +15,7 @@ import { getConfig } from './common';
 import * as httpUtil from './http-util';
 import * as kafkaUtil from './kafka-util';
 import { logManualCleanupInstructions } from './cleanup-util';
-import { DEVICE_LIVE_MESSAGES, getConfigEnabledScenarios, getThingId, MODIFY_THINGS, TestConfig } from './config';
+import { DEVICE_LIVE_MESSAGES, getConfigEnabledScenarios, getStaleThingsFilter, getThingId, MODIFY_THINGS, TestConfig } from './config';
 import { debugLog } from './utils';
 import { WebSocketChannel } from './channels/websocket-channel';
 
@@ -30,6 +30,8 @@ interface DeleteThingsResult {
     things: DeleteCounts;
     policies: DeleteCounts;
 }
+
+const formatCounts = (c: DeleteCounts) => `${c.deleted} deleted, ${c.notFound} not found, ${c.failed} failed`;
 
 /**
  * TestSetup - Manages resource lifecycle for Artillery tests
@@ -55,9 +57,15 @@ export class TestSetup {
 
     readonly shouldDeleteThings = this.config.things.deleteAfterTest && this.config.things.count > 0;
     readonly shouldDeleteConnections = this.config.connections.deleteAfterTest;
+    /** Run id of this run's things (`…-artillery-<runId>`); null in cleanup-only mode, which sweeps every run. */
+    readonly runId: string | null;
 
-    public constructor(cleanupOnly: boolean = false) {
+    public constructor(cleanupOnly: boolean = false, runId: string | null = null) {
         this.cleanupOnly = cleanupOnly;
+        this.runId = runId;
+        if (!cleanupOnly && !runId) {
+            throw new Error('[Setup] A run id is required unless running in cleanup-only mode');
+        }
         if (cleanupOnly) {
             this.httpPushConnectionId = this.config.connections.preCreatedIds.httpPush || null;
             this.httpPushConnectionCreated = true;
@@ -148,6 +156,10 @@ export class TestSetup {
             throw new Error('[Setup] setupConnections() must run before createThings() (Kafka topics are created there)');
         }
 
+        // Leftovers of earlier runs cannot collide with this run's ids, but they inflate the database
+        // and skew the search results - sweep them before creating anything (D2).
+        await this.sweepStaleThings(this.runId!);
+
         if (this.config.connections.preCreatedIds.kafkaTarget) {
             console.log(`[Ditto] Using existing Kafka Target connection: ${this.config.connections.preCreatedIds.kafkaTarget}`);
             this.kafkaTargetConnectionId = this.config.connections.preCreatedIds.kafkaTarget;
@@ -165,41 +177,95 @@ export class TestSetup {
         await kafkaUtil.initializeConsumer();
 
         this.createThingsInitiated = true;
-        await kafkaUtil.createThingsAndPolicies(this.config.things.count, this.topicPartitions.reply);
+        await kafkaUtil.createThingsAndPolicies(this.config.things.count, this.topicPartitions.reply, this.runId!);
 
         console.log(`[Setup] Created ${this.config.things.count} things`);
     }
 
     /**
-     * Delete every test thing and its (inline-created, same id) policy.
+     * Delete every thing of THIS run and its (inline-created, same id) policy, by id.
      *
-     * Never throws and never stops early: this is also what the cleanup-only mode runs before a
-     * benchmark, so it must get through all ids on a dirty database. 404 is a normal outcome
-     * (clean database, or a thing that was never created). The policy is deleted only once the
-     * thing is gone (deleted or 404): Ditto allows deleting a policy that a thing still references,
-     * after which that thing is inaccessible for good. A policy skipped because its thing delete
-     * failed is exactly the orphan the next cleanup pass self-heals (thing 404 -> policy deleted).
+     * Never throws and never stops early. 404 is a normal outcome (a thing that was never created).
+     * The policy is deleted only once the thing is gone (deleted or 404): Ditto allows deleting a
+     * policy that a thing still references, after which that thing is inaccessible for good. The
+     * 404 path is also the only way to reach the policy of a thing whose creation failed (no thing,
+     * no search hit) - which is why the end-of-run cleanup is id-based and not a sweep.
      */
     private async deleteThings(): Promise<DeleteThingsResult> {
         const things: DeleteCounts = { deleted: 0, notFound: 0, failed: 0 };
         const policies: DeleteCounts = { deleted: 0, notFound: 0, failed: 0 };
 
-        if (!this.shouldDeleteThings) {
+        if (!this.shouldDeleteThings || !this.runId) {
             return { ok: true, things, policies };
         }
 
-        console.log(`[Cleanup] Deleting ${this.config.things.count} things and their policies...`);
+        console.log(`[Cleanup] Deleting ${this.config.things.count} things of run ${this.runId} and their policies...`);
 
         for (let i = 0; i < this.config.things.count; i++) {
-            const thingId = getThingId(this.config, i);
+            const thingId = getThingId(this.config, i, this.runId);
             const thingGone = await this.deleteEntity('thing', thingId, () => httpUtil.deleteThing(thingId), things);
             if (thingGone) {
                 await this.deleteEntity('policy', thingId, () => httpUtil.deletePolicy(thingId), policies);
             }
         }
 
-        const format = (c: DeleteCounts) => `${c.deleted} deleted, ${c.notFound} not found, ${c.failed} failed`;
-        console.log(`[Cleanup] Things: ${format(things)}; Policies: ${format(policies)}`);
+        console.log(`[Cleanup] Things: ${formatCounts(things)}; Policies: ${formatCounts(policies)}`);
+        return { ok: things.failed === 0 && policies.failed === 0, things, policies };
+    }
+
+    /**
+     * Delete every thing this tool ever created (any run - ids carrying the `-artillery-` marker),
+     * except the run `excludeRunId`, together with the policy each search hit RETURNS (never assumed
+     * to equal the thing id). Runs in cleanup-only mode (all runs) and before createThings()
+     * (all but the current run).
+     *
+     * Search, one pass: count (log line), then cursor pages of `size(200)` until no cursor comes
+     * back. Deletes lag in the search index, so page 1 is never re-queried "until empty". A hit
+     * whose thing is already gone (index lag) still gets its policy deleted via the 404 path. The
+     * same policy rule as deleteThings() applies: a policy is only deleted once its thing is gone.
+     *
+     * A failing search request throws (no silent skip); individual delete failures are counted,
+     * logged and reported in the result.
+     *
+     * Not covered, by design: a policy whose thing is gone is invisible to search (Ditto has no
+     * policy search) - with per-run ids it can no longer collide with anything, it is junk only.
+     */
+    private async sweepStaleThings(excludeRunId?: string): Promise<DeleteThingsResult> {
+        const things: DeleteCounts = { deleted: 0, notFound: 0, failed: 0 };
+        const policies: DeleteCounts = { deleted: 0, notFound: 0, failed: 0 };
+
+        if (!this.config.things.deleteAfterTest) {
+            return { ok: true, things, policies };
+        }
+
+        const filter = getStaleThingsFilter(this.config, excludeRunId);
+        const total = await httpUtil.countThings(filter);
+        console.log(`[Cleanup] Stale things${excludeRunId ? ` (all runs except ${excludeRunId})` : ' (all runs)'}: ` +
+            `${total} found by filter ${filter}`);
+
+        let cursor: string | undefined;
+        let seen = 0;
+        do {
+            const page = await httpUtil.searchThings(filter, cursor);
+            for (const { thingId, policyId } of page.items) {
+                seen++;
+                const thingGone = await this.deleteEntity('thing', thingId, () => httpUtil.deleteThing(thingId), things);
+                if (!thingGone) {
+                    continue;
+                }
+                if (!policyId) {
+                    debugLog(`[Cleanup] thing ${thingId} carries no policyId - policy skipped`);
+                    continue;
+                }
+                await this.deleteEntity('policy', policyId, () => httpUtil.deletePolicy(policyId), policies);
+            }
+            cursor = page.cursor;
+        } while (cursor);
+
+        if (seen !== total) {
+            debugLog(`[Cleanup] Stale things: counted ${total}, paged ${seen} (index changed meanwhile)`);
+        }
+        console.log(`[Cleanup] Stale things: ${formatCounts(things)}; Policies: ${formatCounts(policies)}`);
         return { ok: things.failed === 0 && policies.failed === 0, things, policies };
     }
 
@@ -291,7 +357,14 @@ export class TestSetup {
             // Stop producer/consumer first to prevent receiving further messages from ditto
             await kafkaUtil.stopProducerAndConsumer();
             let thingsResult: DeleteThingsResult | null = null;
-            if (this.createThingsInitiated || this.cleanupOnly) {
+            // Keyed on the run id, NOT on `cleanupOnly`: the processor also sets cleanupOnly during
+            // the setup phase, and the cleanup after a failed setup must delete this run's ids (the
+            // policy of a never-created thing is only reachable that way), not sweep all runs.
+            if (!this.runId) {
+                // Cleanup-only mode: sweep whatever any run left behind.
+                thingsResult = await this.sweepStaleThings();
+                this.thingsDeleted = thingsResult.ok;
+            } else if (this.createThingsInitiated) {
                 thingsResult = await this.deleteThings();
                 this.thingsDeleted = thingsResult.ok;
             }
@@ -312,7 +385,7 @@ export class TestSetup {
                 console.error('');
                 logManualCleanupInstructions(
                     this.thingsDeleted, this.connectionsDeleted,
-                    this.config.things.count,
+                    this.config.things.count, this.runId,
                     this.kafkaSourceConnectionCreated ? this.kafkaSourceConnectionId : null,
                     this.kafkaTargetConnectionCreated ? this.kafkaTargetConnectionId : null,
                     this.httpPushConnectionCreated ? this.httpPushConnectionId : null
@@ -326,9 +399,9 @@ export class TestSetup {
         if (!alreadyLoggedCleanupInfo) {
             console.error('');
             logManualCleanupInstructions(
-                this.thingsDeleted || !this.shouldDeleteThings, 
+                this.thingsDeleted || !this.shouldDeleteThings,
                 this.connectionsDeleted || !this.shouldDeleteConnections,
-                this.config.things.count,
+                this.config.things.count, this.runId,
                 this.kafkaSourceConnectionCreated ? this.kafkaSourceConnectionId : null,
                 this.kafkaTargetConnectionCreated ? this.kafkaTargetConnectionId : null,
                 this.httpPushConnectionCreated ? this.httpPushConnectionId : null

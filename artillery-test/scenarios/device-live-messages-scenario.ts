@@ -30,7 +30,7 @@ export const deviceLiveMessagesScenario: Scenario = {
     async execute(context: any, events: any): Promise<void> {
         const config = getConfig();
         const channelType = context.vars?.channel || CHANNEL_HTTP;
-        const thingId = getRandomThingId(config);
+        const thingId = getRandomThingId(config, context.vars.runId);
         const timeout = getScenarioTimeout(config, DEVICE_LIVE_MESSAGES);
 
         try {

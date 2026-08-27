@@ -15,7 +15,7 @@ import { ArtilleryConfig, getDefaultArtilleryConfig } from './artillery-config';
 import { ConnectionsConfig, getDefaultConnectionsConfig } from './connections-config';
 import { DittoConfig, getDefaultDittoConfig } from './ditto-config';
 import { ScenarioConfig, ScenarioChannelWeights, ScenarioName, getDefaultScenariosConfig, DEFAULT_SCENARIO_TIMEOUT } from './scenarios-config';
-import { ThingsConfig, getDefaultThingsConfig } from './things-config';
+import { ThingsConfig, getDefaultThingsConfig, RUN_ID_MARKER } from './things-config';
 import { WarmupConfig, getDefaultWarmupConfig } from './warmup-config';
 
 export interface TestConfigData {
@@ -53,22 +53,38 @@ export class TestConfig implements TestConfigData {
 }
 
 /**
-     * Get the full thing ID for a given index.
-     * @param index - Zero-based index
-     * @returns Full thing ID (e.g., "org.eclipse.ditto:test-thing-1")
-     */
-export function getThingId(testConfig: TestConfigData, index: number): string {
-    const { namespace, idTemplate } = testConfig.things;
-    return `${namespace}:${idTemplate}${index + testConfig.things.startIndex}`;
+ * Get the full thing ID for a given index of the given run.
+ * @param index - Zero-based index
+ * @param runId - Run id the thing belongs to (see ThingsConfig.runId)
+ * @returns Full thing ID (e.g., "org.eclipse.ditto:test-thing-1-artillery-<runId>")
+ */
+export function getThingId(testConfig: TestConfigData, index: number, runId: string): string {
+    const { namespace, idTemplate, startIndex } = testConfig.things;
+    return `${namespace}:${idTemplate}${index + startIndex}-${RUN_ID_MARKER}-${runId}`;
 }
 
 /**
- * Get a random thing ID from the configured range.
+ * Get a random thing ID from the configured range of the given run.
  * @returns Random thing ID
  */
-export function getRandomThingId(testConfig: TestConfigData): string {
+export function getRandomThingId(testConfig: TestConfigData, runId: string): string {
     const index = Math.floor(Math.random() * testConfig.things.count);
-    return getThingId(testConfig, index);
+    return getThingId(testConfig, index, runId);
+}
+
+/**
+ * RQL filter matching every thing this tool (with the configured namespace and id template) ever
+ * created, whatever its run id - optionally excluding one run. The literal namespace + template
+ * prefix is kept in front of the wildcard so the search can use the thingId index.
+ *
+ * Example: `and(like(thingId,"org.eclipse.ditto:test-thing-*-artillery-*"),not(like(thingId,"*-artillery-<runId>")))`
+ */
+export function getStaleThingsFilter(testConfig: TestConfigData, excludeRunId?: string): string {
+    const marker = `like(thingId,"${getDeviceIdTemplate(testConfig)}*-${RUN_ID_MARKER}-*")`;
+    if (!excludeRunId) {
+        return marker;
+    }
+    return `and(${marker},not(like(thingId,"*-${RUN_ID_MARKER}-${excludeRunId}")))`;
 }
 
 /**

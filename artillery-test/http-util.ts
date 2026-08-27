@@ -32,6 +32,21 @@ import { getAuthProvider, getAuthHeaders } from './ditto-auth-util';
 import { debugLog } from './utils';
 import { getKafkaBootstrapServers } from './config';
 
+/** Page size of the stale-things search (Ditto caps `size` at 200). */
+const SEARCH_PAGE_SIZE = 200;
+
+/** One search hit of {@link searchThings}: only the two fields the sweep needs. */
+export interface ThingSearchItem {
+    thingId: string;
+    policyId?: string;
+}
+
+export interface ThingSearchPage {
+    items: ThingSearchItem[];
+    /** Present when more results follow; pass it to the next {@link searchThings} call. */
+    cursor?: string;
+}
+
 function getDittoBaseUriFull(): string {
     const config = getConfig();
     return `${config.ditto.protocol.http}://${config.ditto.baseUri}`;
@@ -319,6 +334,46 @@ async function searchThingById(id: string): Promise<any> {
     }
 }
 
+function getDittoSearchUri(): string {
+    return `${getDittoBaseUriFull()}/api/2/search/things`;
+}
+
+/**
+ * Count the things matching an RQL filter (`GET /api/2/search/things/count`).
+ */
+async function countThings(filter: string): Promise<number> {
+    const response = await fetchWithTimeout(`${getDittoSearchUri()}/count?filter=${encodeURIComponent(filter)}`, {
+        method: 'GET',
+        headers: getAuthHeaders()
+    });
+    if (!response.ok) {
+        throw new Error(`Failed to count things for filter ${filter}: ${response.status} ${response.statusText}`);
+    }
+    return Number(await response.text());
+}
+
+/**
+ * One page of thing ids + policy ids matching an RQL filter, using Ditto's cursor paging
+ * (`option=size(200),cursor(...)`; the filter must be identical for every page). Uses plain fetch:
+ * the JS client's search handle has no cursor support and its `withLimit` is deprecated.
+ */
+async function searchThings(filter: string, cursor?: string): Promise<ThingSearchPage> {
+    const option = `size(${SEARCH_PAGE_SIZE})${cursor ? `,cursor(${cursor})` : ''}`;
+    const url = `${getDittoSearchUri()}?filter=${encodeURIComponent(filter)}&fields=thingId,policyId&option=${encodeURIComponent(option)}`;
+    const response = await fetchWithTimeout(url, {
+        method: 'GET',
+        headers: getAuthHeaders()
+    });
+    if (!response.ok) {
+        throw new Error(`Failed to search things for filter ${filter}: ${response.status} ${response.statusText}`);
+    }
+    const page: any = await response.json();
+    return {
+        items: (page.items ?? []) as ThingSearchItem[],
+        cursor: page.cursor || undefined
+    };
+}
+
 // ======================
 // Live Messages
 // ======================
@@ -569,6 +624,8 @@ export {
     getThings as getThingsBatch,
     modifyFeatureProperty,
     searchThingById,
+    countThings,
+    searchThings,
     sendLiveMessageToThing,
     deleteThing,
     deletePolicy

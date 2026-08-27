@@ -19,7 +19,17 @@ export interface ThingsConfig {
     createBeforeTest: boolean;
     createBatchSize: number;
     deleteAfterTest: boolean;
+    /**
+     * Identifier of the data set this run works on; appended to every thing id as
+     * `-artillery-<runId>`. Unset (the default) = a UUID is generated once per run, so the things
+     * of two runs can never collide. Set it (env THINGS_RUN_ID) to name the run, e.g. from CI, or
+     * to reuse an existing data set with `createBeforeTest: false`.
+     */
+    runId?: string;
 }
+
+/** Marker every tool-created thing id carries (`…-artillery-<runId>`); the stale-data sweep selects on it. */
+export const RUN_ID_MARKER = 'artillery';
 
 export function getDefaultThingsConfig(): ThingsConfig {
     return {

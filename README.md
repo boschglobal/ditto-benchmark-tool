@@ -71,6 +71,7 @@ npm run test
 | `CONFIG_PATH` | Path to YAML config file (default: `./config.yml`) |
 | `DITTO_BASE_URI` | Ditto API base URL |
 | `THINGS_COUNT` | Number of things to create/use |
+| `THINGS_RUN_ID` | Run id suffix of every thing id (`…-artillery-<runId>`); unset = a UUID per run. Required with `createBeforeTest: false` (see [Thing ids and run ids](#thing-ids-and-run-ids)) |
 | `CREATE_THINGS` | Set to "1" to create things before test |
 | `DELETE_THINGS` | Set to "1" to delete things after test |
 | `DELETE_DITTO_CONNECTIONS` | Set to "1" to delete the connections created by the test run |
@@ -82,6 +83,19 @@ npm run test
 | `RUN_WARMUP` | Set to "1" to enable warmup phase |
 | `DEBUG_LOGGING` | Enables debug logging when set to any value, including "0". Unset it to disable |
 | `CLEANUP_ONLY` | Set to "1" to only run cleanup (no test scenarios) |
+
+### Thing ids and run ids
+
+Every thing the tool creates is named `<namespace>:<idTemplate><n>-artillery-<runId>`, e.g.
+`org.eclipse.ditto:test-thing-1-artillery-3f2c…`, with `n` from `things.startIndex` to
+`startIndex + count - 1`. The run id is `things.runId` / `THINGS_RUN_ID` when set, otherwise a UUID
+generated once per run (logged as `[Setup] Run id: …`). Two runs can therefore never collide on
+thing or policy ids, whatever a previous run left behind, and the `-artillery-` marker lets the
+cleanup find every thing the tool ever created (see [Cleaning Up Residual Test Data](#cleaning-up-residual-test-data)).
+
+Runs with `createBeforeTest: false` work on an existing data set and must be told which one:
+set `THINGS_RUN_ID` to the run id that created it, otherwise every request targets ids that do not
+exist. The pre-run sweep is skipped in that mode.
 
 ### Scenario Configuration
 
@@ -176,11 +190,13 @@ await channelClient.sendLiveMessage({ thingId, subject, payload });
 ### Artillery Lifecycle
 
 1. **Before Hook** (runs once, not in VU context):
-   - `beforeTest()`: Check that Ditto is available, then in this order: create the Kafka topics (a
-     pre-existing topic is verified against the configured partition count - a mismatch fails the
-     setup, because a topic auto-created by a Ditto subscribe has only 1 partition), create the
-     connections (the Kafka source connection is waited on until its consumer group has all source
-     partitions assigned, not just until Ditto reports it open), then create the things
+   - `beforeTest()`: Check that Ditto is available, resolve the run id (exported to every VU as
+     `context.vars.runId`), then in this order: create the Kafka topics (a pre-existing topic is
+     verified against the configured partition count - a mismatch fails the setup, because a topic
+     auto-created by a Ditto subscribe has only 1 partition), create the connections (the Kafka
+     source connection is waited on until its consumer group has all source partitions assigned,
+     not just until Ditto reports it open), sweep the things of earlier runs (search on the
+     `-artillery-` marker, current run excluded), then create the things
    - `runWarmupIfEnabled()`: If enabled, pre-cache things by reading them in batches
 
 2. **VU Execution** (each VU runs scenarios):
@@ -188,9 +204,9 @@ await channelClient.sendLiveMessage({ thingId, subject, payload });
    - Each VU executes one enabled scenario and channel combination, chosen by weight
 
 3. **After Hook** (runs once after all VUs complete):
-   - `afterTest()`: Clean up things and their policies (404 tolerated; a policy is only deleted once
-     its thing is gone - on a clean database that is ~2 x `things.count` 404 calls, roughly twice
-     the runtime of the previous cleanup-only mode), connections, and Kafka topics
+   - `afterTest()`: Delete this run's things and their policies by id (404 tolerated; a policy is
+     only deleted once its thing is gone - the 404 path is also what reaches the policy of a thing
+     whose creation failed, which no search can see), then connections and Kafka topics
 
 ## Running the load test
 
@@ -206,8 +222,8 @@ SCENARIOS_TO_RUN="readThings,searchThings" npm run test
 
 If a test run is interrupted or fails, residual data (things and their policies, connections, Kafka topics) may remain. Use cleanup-only mode to remove this data.
 
-Cleanup-only mode uses the same configuration as a test run. Use the same thing settings (count, start index, ID template
-and namespace) and Kafka topic names as the run you are cleaning up. It deletes:
+Cleanup-only mode uses the same configuration as a test run. Use the same thing ID template and namespace and the same
+Kafka topic names as the run you are cleaning up. It deletes:
 
 - **Things and their policies**, if `things.deleteAfterTest` / `DELETE_THINGS` is enabled
 - **Connections**, if `connections.deleteAfterTest` / `DELETE_DITTO_CONNECTIONS` is enabled, but only those whose IDs are
@@ -218,12 +234,24 @@ and namespace) and Kafka topic names as the run you are cleaning up. It deletes:
 ### Quick Cleanup
 
 ```bash
-# Delete things and Kafka topics (add the connection IDs to also delete connections)
+# Delete every thing this tool ever created (any run) and the Kafka topics (add the connection IDs to also delete connections)
 CLEANUP_ONLY=1 DELETE_THINGS=1 DELETE_CREATE_UPDATE_THING_TOPICS=1 npm run test
 ```
 
-Cleanup-only mode exits with a non-zero code when something could not be deleted (the counts per
-kind are printed as `[Cleanup] Things: … ; Policies: …`), so a CI gate or Kubernetes Job can detect it.
+Cleanup-only mode does not iterate `things.count` ids: it searches for every thing whose id carries
+the `-artillery-` marker (`like(thingId,"<namespace>:<idTemplate>*-artillery-*")`, cursor-paged,
+one pass) and deletes each thing and then the policy the search hit returns - so it works whatever
+run ids and counts the leftovers have, and takes seconds instead of `2 x things.count` 404s on a
+clean database. `THINGS_COUNT` and `THINGS_RUN_ID` are irrelevant in this mode.
+
+The policy is deleted only once its thing is gone (deleted, or 404 - Ditto allows deleting a policy a
+thing still references, after which the thing is unreachable for good). Not covered: a policy
+whose thing no longer exists is invisible to search (Ditto has no policy search); with per-run ids
+it cannot collide with anything, so it is junk only. Sweep results are printed as
+`[Cleanup] Stale things: X deleted, Y not found, Z failed; Policies: …`.
+
+Cleanup-only mode exits with a non-zero code when something could not be deleted (or the search
+itself failed), so a CI gate or Kubernetes Job can detect it.
 
 ### Selective Cleanup
 

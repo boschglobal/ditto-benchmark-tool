@@ -12,14 +12,15 @@
 */
 
 import { getConfig } from './common';
-import { getThingId } from './config';
+import { getThingId, RUN_ID_MARKER } from './config';
 
 /**
  * Log manual cleanup instructions when automated cleanup fails
  */
 export function logManualCleanupInstructions(
     thingsDeleted: boolean, connectionsDeleted: boolean,
-    thingsCount: number, kafkaSourceConnectionId: string | null,
+    thingsCount: number, runId: string | null,
+    kafkaSourceConnectionId: string | null,
     kafkaTargetConnectionId: string | null,
     httpPushConnectionId: string | null): void {
 
@@ -69,8 +70,13 @@ export function logManualCleanupInstructions(
     console.error('========================================================');
 
     if (!thingsDeleted) {
-        console.error(`# Things to delete: ${thingsCount}`);
-        console.error(`#   Range: ${getThingId(config, 0)} to ${getThingId(config, thingsCount - 1)}`);
+        if (runId) {
+            console.error(`# Things of this run to delete: ${thingsCount} (run id ${runId})`);
+            console.error(`#   Range: ${getThingId(config, 0, runId)} to ${getThingId(config, thingsCount - 1, runId)}`);
+            envLines.push(`THINGS_RUN_ID=${runId}`);
+        }
+        console.error(`# Cleanup-only mode sweeps EVERY thing of this tool (any run: ids matching *-${RUN_ID_MARKER}-*)`);
+        console.error('# and its policy; a policy whose thing was never created is found only via the run\'s ids.');
     }
 
     console.error('');

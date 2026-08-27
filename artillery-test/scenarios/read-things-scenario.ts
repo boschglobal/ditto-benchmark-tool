@@ -23,7 +23,7 @@ import { getRandomThingId } from '../config';
 export const readThingsScenario: Scenario = {
     async execute(context: any, events: any): Promise<void> {
         const channelClient = new HttpChannel();
-        const thingId = getRandomThingId(getConfig());
+        const thingId = getRandomThingId(getConfig(), context.vars.runId);
 
         try {
             await executeWithMetrics(

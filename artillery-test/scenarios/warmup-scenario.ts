@@ -30,8 +30,10 @@ export const warmupScenario: Scenario = {
         const config = getConfig();
         const channel = context.vars?.channel || CHANNEL_HTTP;
         const channelClient = new HttpChannel();
+        // Set by beforeTest() on the same `before` flow context.
+        const runId: string = context.vars.runId;
 
-        debugLog(`=== ${WARMUP} SCENARIO (${channel}) ===`);
+        debugLog(`=== ${WARMUP} SCENARIO (${channel}, run ${runId}) ===`);
 
         const batchSize = config.warmup.batchSize;
         const maxDuration = parseDuration(config.warmup.maxDuration);
@@ -48,7 +50,7 @@ export const warmupScenario: Scenario = {
 
                 const thingIds: string[] = [];
                 for (let j = i; j < Math.min(i + batchSize, config.things.count); j++) {
-                    thingIds.push(getThingId(config, j));
+                    thingIds.push(getThingId(config, j, runId));
                 }
 
                 try {

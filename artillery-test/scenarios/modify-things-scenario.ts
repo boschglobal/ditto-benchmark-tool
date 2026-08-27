@@ -32,7 +32,7 @@ export const modifyThingsScenario: Scenario = {
     async execute(context: any, events: any): Promise<void> {
         const config = getConfig();
         const channel = context.vars?.channel || CHANNEL_HTTP;
-        const thingId = getRandomThingId(config);
+        const thingId = getRandomThingId(config, context.vars.runId);
         const timeout = getScenarioTimeout(config, MODIFY_THINGS);
 
         try {

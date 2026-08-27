@@ -347,7 +347,11 @@ async function deleteTopics(): Promise<void> {
     }
 }
 
-async function sendCreateThingsAndPolicies(thingsCount: number, replyPartitions: number): Promise<void> {
+/**
+ * Create `thingsCount` things (with their inline policies) for run `runId` via the Ditto Kafka source,
+ * batch by batch, waiting for the created-events on the reply topic.
+ */
+async function sendCreateThingsAndPolicies(thingsCount: number, replyPartitions: number, runId: string): Promise<void> {
     const prod = await initializeProducer();
     const cons = await initializeConsumer();
 
@@ -372,7 +376,7 @@ async function sendCreateThingsAndPolicies(thingsCount: number, replyPartitions:
 
         const batchThingIds: string[] = [];
         for (let i = offset; i < batchEnd; i++) {
-            batchThingIds.push(getThingId(config, i));
+            batchThingIds.push(getThingId(config, i, runId));
         }
 
         const consumePromise = registerBatchConsumer(batchNum + 1, new Set(batchThingIds));

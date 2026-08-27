@@ -12,6 +12,7 @@
  */
 
 import * as fs from 'fs';
+import { randomUUID } from 'crypto';
 import {
     getConfig,
     ALL_CHANNELS
@@ -34,6 +35,9 @@ import { CHANNEL_HTTP, getConfigEnabledScenarios, WARMUP } from './config';
 let testSetup: TestSetup | null = null;
 let cleanupInProgress = false;
 let setupFailed = false;
+// Run id of this run (main thread only; VUs get it via context.vars.runId, see beforeTest()).
+let currentRunId: string | null = null;
+let missingRunIdReported = false;
 
 // ======================
 // ABORT FILE HANDLING
@@ -159,7 +163,16 @@ export async function beforeTest(context: any, events: any): Promise<void> {
         }
     }
 
-    testSetup = new TestSetup();
+    // Every thing id of this run ends in `-artillery-<runId>`, so the things of two runs can never
+    // collide (and the stale sweep can tell them apart). Artillery serialises the `before` hook's
+    // context.vars to every worker and merges them into each VU context, which is how the id
+    // reaches the scenarios; `afterTest()` and the setup use the TestSetup instance.
+    currentRunId = config.things.runId || randomUUID();
+    console.log(`[Setup] Run id: ${currentRunId}${config.things.runId ? ' (from config/THINGS_RUN_ID)' : ' (generated)'}`);
+    context.vars = context.vars || {};
+    context.vars.runId = currentRunId;
+
+    testSetup = new TestSetup(false, currentRunId);
     try {
         testSetup.cleanupOnly = true;
         await testSetup.setupConnections();
@@ -213,6 +226,8 @@ export async function runWarmupIfEnabled(context: any, events: any): Promise<voi
 
     context.vars = context.vars || {};
     context.vars.channel = CHANNEL_HTTP;
+    // Same `before` flow context as beforeTest(); keep the fallback for safety.
+    context.vars.runId = context.vars.runId || currentRunId;
 
     await warmupScenario.execute(context, events);
 
@@ -290,6 +305,15 @@ function prepareScenarioContext(context: any): boolean {
     context.vars.channel = channel;
     context.vars.scenarioName = scenarioName;
     context.vars.vuId = context._uid || context.vars?.$uuid || 'unknown';
+    // Propagated from beforeTest() by Artillery; a configured id (THINGS_RUN_ID) is also visible here.
+    context.vars.runId = context.vars.runId || currentRunId || getConfig().things.runId;
+    if (!context.vars.runId) {
+        if (!missingRunIdReported) {
+            missingRunIdReported = true;
+            console.error(`[Scenario: ${scenarioName}] No run id in the VU context - scenarios are skipped (set THINGS_RUN_ID or check the before hook)`);
+        }
+        return false;
+    }
 
     debugLog(`[Scenario: ${scenarioName}] [VU: ${context.vars.vuId}] Starting`);
     return true;

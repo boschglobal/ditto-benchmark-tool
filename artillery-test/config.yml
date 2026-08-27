@@ -37,6 +37,9 @@ things:
   createBeforeTest: true
   createBatchSize: 100
   deleteAfterTest: true
+  # Every thing id is <namespace>:<idTemplate><n>-artillery-<runId>. Unset = a UUID per run (env
+  # THINGS_RUN_ID overrides). Required when reusing an existing data set (createBeforeTest: false).
+  # runId: my-run
 
 # ====================
 # CONNECTION MANAGEMENT
