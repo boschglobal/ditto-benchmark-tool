@@ -149,27 +149,32 @@ async function fetchWithTimeout(url: string, options: RequestInit): Promise<Resp
     });
 }
 
-async function createHttpPushConnection(): Promise<any> {
-    console.log('[Ditto] Creating HTTP Push connection...');
+async function createHttpPushConnections(): Promise<any[]> {
     const config = getConfig();
-    const connectionBody = constructHttpPushConnection(
+    const connectionBodies = constructHttpPushConnections(
         config.connections.httpPush.clientCount,
         config.connections.httpPush.parallelism
     );
 
-    const response = await fetchWithTimeout(getDittoConnectionsUri(), {
-        method: 'POST',
-        headers: getDevopsHeaders(),
-        body: JSON.stringify(connectionBody)
-    });
+    const connections: any[] = [];
+    for (const connectionBody of connectionBodies) {
+        console.log(`[Ditto] Creating HTTP Push connection '${connectionBody.name}'...`);
+        const response = await fetchWithTimeout(getDittoConnectionsUri(), {
+            method: 'POST',
+            headers: getDevopsHeaders(),
+            body: JSON.stringify(connectionBody)
+        });
 
-    if (!response.ok) {
-        throw new Error(`Failed to create HTTP Push connection: ${response.status} ${response.statusText}`);
+        if (!response.ok) {
+            throw new Error(`Failed to create HTTP Push connection '${connectionBody.name}': ` +
+                `${response.status} ${response.statusText}`);
+        }
+
+        const connection: any = await response.json();
+        console.log(`[Ditto] HTTP Push connection '${connectionBody.name}' created: ${connection.id}`);
+        connections.push(connection);
     }
-
-    const connection: any = await response.json();
-    console.log(`[Ditto] HTTP Push connection created: ${connection.id}`);
-    return connection;
+    return connections;
 }
 
 async function createKafkaSourceConnection(customAckConnectionId?: string): Promise<any> {
@@ -412,16 +417,22 @@ async function deletePolicy(id: string): Promise<any> {
 // Connection Construction Helpers
 // ======================
 
-function constructHttpPushConnection(clientCount: number, parallelism: number): any {
+const DEFAULT_HTTP_PUSH_CONNECTION_NAME = 'http-push-connection';
+
+function constructHttpPushConnections(clientCount: number, parallelism: number): any[] {
     const config = getConfig();
     const authContext = getPreAuthenticatedValue();
     const httpPushConfig = config.connections.httpPush;
-    console.log(httpPushConfig.targets);
-    // Build targets from config
-    //bugs maybe we change the original config here
-    const targets = httpPushConfig.targets
+
+    // Group targets by connection name: targets sharing a name form one connection, so every
+    // name gets its own in-flight queue (parallelism). With a single connection the twin-event
+    // flood of the modify scenarios queues live-message replies at the same parallelism limit
+    // (observed 2026-09-02: a reweighted 1920 ops/s run pushed only ~190 live msg/s yet 31%
+    // timed out behind ~1150 twin events/s).
+    const grouped = new Map<string, any[]>();
+    httpPushConfig.targets
         .filter(targetConfig => targetConfig.topics.length > 0)
-        .map(targetConfig => {
+        .forEach(targetConfig => {
             const target: any = {
                 address: targetConfig.address,
                 topics: targetConfig.topics,
@@ -432,12 +443,15 @@ function constructHttpPushConnection(clientCount: number, parallelism: number): 
                 target.issuedAcknowledgementLabel = targetConfig.issuedAcknowledgementLabel;
             }
 
-            return target;
+            const name = targetConfig.connectionName || DEFAULT_HTTP_PUSH_CONNECTION_NAME;
+            if (!grouped.has(name)) {
+                grouped.set(name, []);
+            }
+            grouped.get(name)!.push(target);
         });
-    console.log(targets);
 
-    return {
-        name: 'http-push-connection',
+    return Array.from(grouped.entries()).map(([name, targets]) => ({
+        name: name,
         connectionType: 'http-push',
         connectionStatus: 'open',
         uri: httpPushConfig.uri,
@@ -448,7 +462,7 @@ function constructHttpPushConnection(clientCount: number, parallelism: number): 
         sources: [],
         targets: targets,
         tags: ['benchmark']
-    };
+    }));
 }
 
 function constructKafkaSourceConnection(customAckConnectionId?: string): any {
@@ -615,7 +629,7 @@ function constructThingPolicy(): any {
 
 export {
     initializeDittoClient,
-    createHttpPushConnection,
+    createHttpPushConnections,
     createKafkaSourceConnection,
     createKafkaTargetConnection,
     waitForConnectionToOpen,

@@ -39,10 +39,10 @@ const formatCounts = (c: DeleteCounts) => `${c.deleted} deleted, ${c.notFound} n
  */
 export class TestSetup {
     readonly config: TestConfig = getConfig();
-    httpPushConnectionId: string | null = null;
+    httpPushConnectionIds: string[] = [];
     kafkaSourceConnectionId: string | null = null;
     kafkaTargetConnectionId: string | null = null;
-    httpPushConnectionCreated: boolean = false;
+    httpPushConnectionsCreated: boolean = false;
     kafkaSourceConnectionCreated: boolean = false;
     kafkaTargetConnectionCreated: boolean = false;
     cleanupCalled: boolean = false;
@@ -67,8 +67,9 @@ export class TestSetup {
             throw new Error('[Setup] A run id is required unless running in cleanup-only mode');
         }
         if (cleanupOnly) {
-            this.httpPushConnectionId = this.config.connections.preCreatedIds.httpPush || null;
-            this.httpPushConnectionCreated = true;
+            this.httpPushConnectionIds = this.config.connections.preCreatedIds.httpPush
+                ? [this.config.connections.preCreatedIds.httpPush] : [];
+            this.httpPushConnectionsCreated = true;
             this.kafkaSourceConnectionId = this.config.connections.preCreatedIds.kafkaSource || null;
             this.kafkaSourceConnectionCreated = true;
             this.kafkaTargetConnectionId = this.config.connections.preCreatedIds.kafkaTarget || null;
@@ -88,18 +89,18 @@ export class TestSetup {
         const needsHttpPush = scenarioNames.includes(DEVICE_LIVE_MESSAGES) || scenarioNames.includes(MODIFY_THINGS);
         const needsKafkaSource = scenarioNames.includes(MODIFY_THINGS) || this.config.things.createBeforeTest;
 
-        if (needsHttpPush && !this.httpPushConnectionId) {
+        if (needsHttpPush && this.httpPushConnectionIds.length === 0) {
             if (this.config.connections.preCreatedIds.httpPush) {
                 console.log(`[Ditto] Using existing HTTP Push connection: ${this.config.connections.preCreatedIds.httpPush}`);
-                this.httpPushConnectionId = this.config.connections.preCreatedIds.httpPush;
+                this.httpPushConnectionIds = [this.config.connections.preCreatedIds.httpPush];
             } else {
-                const httpConn = await httpUtil.createHttpPushConnection();
-                this.httpPushConnectionId = httpConn.id;
-                this.httpPushConnectionCreated = true;
+                const httpConns = await httpUtil.createHttpPushConnections();
+                this.httpPushConnectionIds = httpConns.map(conn => conn.id);
+                this.httpPushConnectionsCreated = true;
             }
 
-            if (this.httpPushConnectionId) {
-                await httpUtil.waitForConnectionToOpen(this.httpPushConnectionId);
+            for (const connectionId of this.httpPushConnectionIds) {
+                await httpUtil.waitForConnectionToOpen(connectionId);
             }
         }
 
@@ -297,9 +298,11 @@ export class TestSetup {
         console.log('[Cleanup] Deleting connections...');
 
         try {
-            if (this.httpPushConnectionId && this.httpPushConnectionCreated) {
-                await httpUtil.deleteConnection(this.httpPushConnectionId);
-                console.log('[Cleanup] HTTP Push connection deleted');
+            if (this.httpPushConnectionsCreated) {
+                for (const connectionId of this.httpPushConnectionIds) {
+                    await httpUtil.deleteConnection(connectionId);
+                    console.log('[Cleanup] HTTP Push connection deleted');
+                }
             }
 
             if (this.kafkaSourceConnectionId && this.kafkaSourceConnectionCreated) {
@@ -388,7 +391,7 @@ export class TestSetup {
                     this.config.things.count, this.runId,
                     this.kafkaSourceConnectionCreated ? this.kafkaSourceConnectionId : null,
                     this.kafkaTargetConnectionCreated ? this.kafkaTargetConnectionId : null,
-                    this.httpPushConnectionCreated ? this.httpPushConnectionId : null
+                    this.httpPushConnectionsCreated ? this.httpPushConnectionIds : []
                 );
             }
         }
@@ -404,7 +407,7 @@ export class TestSetup {
                 this.config.things.count, this.runId,
                 this.kafkaSourceConnectionCreated ? this.kafkaSourceConnectionId : null,
                 this.kafkaTargetConnectionCreated ? this.kafkaTargetConnectionId : null,
-                this.httpPushConnectionCreated ? this.httpPushConnectionId : null
+                this.httpPushConnectionsCreated ? this.httpPushConnectionIds : []
             );
         }
     }

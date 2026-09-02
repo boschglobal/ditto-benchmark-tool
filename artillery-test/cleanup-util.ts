@@ -22,7 +22,7 @@ export function logManualCleanupInstructions(
     thingsCount: number, runId: string | null,
     kafkaSourceConnectionId: string | null,
     kafkaTargetConnectionId: string | null,
-    httpPushConnectionId: string | null): void {
+    httpPushConnectionIds: string[]): void {
 
 
     if (thingsDeleted && connectionsDeleted) {
@@ -58,9 +58,13 @@ export function logManualCleanupInstructions(
             yamlLines.push(`connections.preCreatedIds.kafkaTarget: "${kafkaTargetConnectionId}"`);
             envLines.push(`KAFKA_TARGET_CONNECTION_ID="${kafkaTargetConnectionId}"`);
         }
-        if (httpPushConnectionId) {
-            yamlLines.push(`connections.preCreatedIds.httpPush: "${httpPushConnectionId}"`);
-            envLines.push(`HTTP_PUSH_CONNECTION_ID="${httpPushConnectionId}"`);
+        if (httpPushConnectionIds.length > 0) {
+            // preCreatedIds carries a single id; extra split connections must be deleted directly.
+            yamlLines.push(`connections.preCreatedIds.httpPush: "${httpPushConnectionIds[0]}"`);
+            envLines.push(`HTTP_PUSH_CONNECTION_ID="${httpPushConnectionIds[0]}"`);
+            httpPushConnectionIds.slice(1).forEach(id => {
+                yamlLines.push(`# additional HTTP Push connection to delete via the connections API: ${id}`);
+            });
         }
     }
 

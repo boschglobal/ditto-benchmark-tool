@@ -15,6 +15,12 @@ export interface HttpPushTargetConfig {
     address: string;
     topics: string[];
     issuedAcknowledgementLabel: string;
+    /**
+     * Targets sharing a connectionName form one Ditto connection; omitted = the single default
+     * 'http-push-connection'. Separate names isolate delivery paths from each other's in-flight
+     * queue (e.g. twin events vs live-message replies).
+     */
+    connectionName?: string;
 }
 
 export interface HttpPushConnectionConfig {
